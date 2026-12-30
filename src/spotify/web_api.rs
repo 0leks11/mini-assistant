@@ -256,6 +256,24 @@ impl SpotifyApiClient {
         uris: Option<&[&str]>,
         device_id: Option<&str>,
     ) -> Result<()> {
+        self.play_with_turn(context_uri, uris, device_id, None)
+            .await
+    }
+
+    /// A named voice play is targeted and rechecks its permit at HTTP send boundaries.
+    pub(crate) async fn play_with_turn(
+        &mut self,
+        context_uri: Option<&str>,
+        uris: Option<&[&str]>,
+        device_id: Option<&str>,
+        turn: Option<(
+            &crate::interaction::TurnAuthorization,
+            crate::interaction::TurnId,
+        )>,
+    ) -> Result<()> {
+        if turn.is_some() && device_id.is_none() {
+            bail!("Named Spotify play requires a target device");
+        }
         let mut url = format!("{}/v1/me/player/play", self.api_base_url);
         if let Some(dev) = device_id {
             url.push_str(&format!("?device_id={dev}"));
@@ -269,7 +287,7 @@ impl SpotifyApiClient {
         };
 
         let first = self
-            .send_authenticated_request(reqwest::Method::PUT, &url, body.as_ref())
+            .send_authenticated_request_with_turn(reqwest::Method::PUT, &url, body.as_ref(), turn)
             .await;
 
         if let Err(e) = first {
@@ -452,19 +470,52 @@ impl SpotifyApiClient {
 
     /// Transfer Spotify Connect playback to a specific device (`PUT /v1/me/player`).
     pub async fn transfer_playback(&mut self, device_id: &str, play: bool) -> Result<()> {
+        self.transfer_playback_with_turn(device_id, play, None)
+            .await
+    }
+
+    async fn transfer_playback_with_turn(
+        &mut self,
+        device_id: &str,
+        play: bool,
+        turn: Option<(
+            &crate::interaction::TurnAuthorization,
+            crate::interaction::TurnId,
+        )>,
+    ) -> Result<()> {
         let url = format!("{}/v1/me/player", self.api_base_url);
         let body = TransferBody {
             device_ids: [device_id],
             play,
         };
-        self.send_authenticated_request(reqwest::Method::PUT, &url, Some(&body))
+        self.send_authenticated_request_with_turn(reqwest::Method::PUT, &url, Some(&body), turn)
             .await
             .context("Spotify transfer playback failed")
     }
 
     /// Locate GPT Mini in `/v1/me/player/devices` and transfer playback to it.
     pub async fn transfer_playback_to_mini(&mut self, play: bool) -> Result<String> {
+        self.transfer_playback_to_mini_with_turn(play, None).await
+    }
+
+    /// Named voice requests must still own their turn after device discovery.
+    /// An already-issued transfer cannot be retracted here.
+    pub(crate) async fn transfer_playback_to_mini_with_turn(
+        &mut self,
+        play: bool,
+        turn: Option<(
+            &crate::interaction::TurnAuthorization,
+            crate::interaction::TurnId,
+        )>,
+    ) -> Result<String> {
+        let current = || turn.is_none_or(|(auth, id)| auth.is_current(id));
+        if !current() {
+            bail!("Spotify transfer turn is no longer current");
+        }
         let devices = self.get_devices().await?;
+        if !current() {
+            bail!("Spotify transfer turn is no longer current");
+        }
         let target = find_mini_device(&devices).context(
             "Устройство GPT Mini не найдено в списке доступных устройств Spotify Connect",
         )?;
@@ -478,7 +529,12 @@ impl SpotifyApiClient {
             play,
             "Transferring Spotify Connect playback to GPT Mini via Web API"
         );
-        self.transfer_playback(target_id, play).await?;
+        if turn.is_some() {
+            self.transfer_playback_with_turn(target_id, play, turn)
+                .await?;
+        } else {
+            self.transfer_playback(target_id, play).await?;
+        }
         Ok(target_id.to_string())
     }
 
@@ -619,6 +675,24 @@ impl SpotifyApiClient {
         url: &str,
         json_body: Option<&T>,
     ) -> Result<()> {
+        self.send_authenticated_request_with_turn(method, url, json_body, None)
+            .await
+    }
+
+    async fn send_authenticated_request_with_turn<T: Serialize>(
+        &mut self,
+        method: reqwest::Method,
+        url: &str,
+        json_body: Option<&T>,
+        turn: Option<(
+            &crate::interaction::TurnAuthorization,
+            crate::interaction::TurnId,
+        )>,
+    ) -> Result<()> {
+        let current = || turn.is_none_or(|(auth, id)| auth.is_current(id));
+        if !current() {
+            bail!("Spotify mutation turn is no longer current");
+        }
         let token = self.ensure_valid_token().await?;
         let mut req = self.http.request(method.clone(), url).bearer_auth(&token);
         if let Some(body) = json_body {
@@ -627,10 +701,16 @@ impl SpotifyApiClient {
             req = req.header(reqwest::header::CONTENT_LENGTH, 0);
         }
 
+        if !current() {
+            bail!("Spotify mutation turn is no longer current");
+        }
         let resp = req.send().await.context("Spotify API request failed")?;
         let status = resp.status();
 
         if status == reqwest::StatusCode::UNAUTHORIZED {
+            if !current() {
+                bail!("Spotify mutation turn is no longer current");
+            }
             debug!("Got 401 from Spotify API, refreshing token and retrying");
             let new_token = self.refresh_token_request().await?;
             let mut retry_req = self
@@ -641,6 +721,9 @@ impl SpotifyApiClient {
                 retry_req = retry_req.json(body);
             } else if method == reqwest::Method::POST || method == reqwest::Method::PUT {
                 retry_req = retry_req.header(reqwest::header::CONTENT_LENGTH, 0);
+            }
+            if !current() {
+                bail!("Spotify mutation turn is no longer current");
             }
             let retry_resp = retry_req.send().await.context("Spotify API retry failed")?;
             let retry_status = retry_resp.status();

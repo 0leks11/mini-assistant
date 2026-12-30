@@ -888,15 +888,17 @@ async fn main() -> Result<()> {
                             &soloist_for_tools,
                             &spotify_client_opt,
                             &req,
+                            &tool_authorization,
                         )
                         .await
                         {
-                            ducker_for_tools.cancel();
-                            if req.function_name == "spotify_play" {
-                                suppress_followup_for_tools
-                                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            let _ = req.reply_tx.send(sp_out);
+                            crate::spotify::complete_spotify_tool_call(
+                                &ducker_for_tools,
+                                &suppress_followup_for_tools,
+                                &tool_authorization,
+                                req,
+                                sp_out,
+                            );
                             continue;
                         }
 
