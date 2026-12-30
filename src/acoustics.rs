@@ -286,6 +286,12 @@ impl AcousticLab {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // The sole settings receiver belongs to the microphone task. Once
+        // it exits, its final metrics are historical, not live readiness.
+        if self.tx.is_closed() {
+            s.runtime.ready = false;
+            s.runtime.mode = "unavailable".into();
+        }
         s.test_session = self.test_session_active.load(Ordering::SeqCst);
         let q = self.events.lock().unwrap_or_else(|e| e.into_inner());
         s.recent_events = q.iter().rev().take(20).cloned().collect();
@@ -667,10 +673,14 @@ impl AcousticLab {
                     aec.config.bulk_delay_samples, aec.config.step_size
                 ),
                 "editable": false,
-                "reason": format!(
-                    "Опорный канал: ALSA hw:0,2 Ch6 loopback. Текущий ERLE: {:.1} дБ, статус DTD: {}.",
-                    aec.erle_db, aec.dtd_status
-                ),
+                "reason": if aec.capture_available {
+                    format!(
+                        "Опорный канал: ALSA hw:0,2 Ch6 loopback. Текущий ERLE: {:.1} дБ, статус DTD: {}.",
+                        aec.erle_db, aec.dtd_status
+                    )
+                } else {
+                    format!("Нет текущих данных захвата. ERLE и уровни недоступны; статус: {}.", aec.dtd_status)
+                },
             }),
             Some(_) => json!({
                 "label": "Эхоподавление / нейросетевое шумоподавление",
@@ -1232,6 +1242,40 @@ mod tests {
                 "Control {key} has valid apply_timing ({timing})"
             );
         }
+    }
+
+    #[test]
+    fn closed_audio_loop_cannot_report_kws_ready() {
+        let settings = WakewordCalibrationConfig::default();
+        let (lab, rx) = AcousticLab::new(settings.clone());
+        assert!(!lab.snapshot().runtime.ready);
+        lab.ready(
+            settings.clone(),
+            RuntimeMetrics {
+                model_loaded: true,
+                pcm_rms: 123.0,
+                keyword_count: 7,
+                mode: "listening".into(),
+                ..Default::default()
+            },
+        );
+        let live = lab.snapshot();
+        assert!(live.runtime.ready);
+        assert_eq!(live.runtime.mode, "listening");
+        // In main the microphone task owns the sole calibration receiver.
+        // Exiting after raw capture drains/EOF drops that receiver.
+        drop(rx);
+        let closed = lab.snapshot();
+        assert!(
+            !closed.runtime.ready,
+            "closed audio loop cannot still be ready"
+        );
+        assert_eq!(closed.runtime.mode, "unavailable");
+        assert!(closed.runtime.model_loaded);
+        assert_eq!(closed.runtime.keyword_count, 7);
+        assert_eq!(closed.runtime.pcm_rms, 123.0);
+        assert_eq!(closed.applied_revision, live.applied_revision);
+        assert_eq!(closed.applied, Some(settings));
     }
 
     #[tokio::test]

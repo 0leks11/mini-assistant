@@ -2052,7 +2052,7 @@ async fn main() -> Result<()> {
                 .await;
 
             if let Some(mut cap) = alsa_capture {
-                cap.stop();
+                cap.stop().context("ALSA capture retirement incomplete")?;
             }
 
             info!("Bye!");

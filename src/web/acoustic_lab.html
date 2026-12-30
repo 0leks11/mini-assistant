@@ -700,11 +700,12 @@ function initAcousticLab() {
     const aec = data.aec;
     const aecToggle = el("aec-enabled-toggle");
     if (aec) {
-      const tone = aec.dtd_status === "ACTIVE" ? "good" : (aec.dtd_status === "CONVERGING" || aec.dtd_status === "DOUBLE_TALK" ? "warn" : (aec.dtd_status === "DISABLED" ? "bad" : ""));
-      setBadge("aec-status-badge", aec.dtd_status || "—", tone);
-      el("aec-erle-value").textContent = Number.isFinite(aec.erle_db) ? (aec.erle_db >= 0 ? "+" : "") + aec.erle_db.toFixed(1) + " дБ" : "—";
-      el("aec-erle-meter").value = Number.isFinite(aec.erle_db) ? Math.max(0, Math.min(40, aec.erle_db)) : 0;
-      if ([aec.ref_rms_dbfs, aec.mic_rms_dbfs, aec.err_rms_dbfs].every(Number.isFinite)) {
+      const captureAvailable = aec.capture_available !== false;
+      const tone = aec.dtd_status === "ACTIVE" ? "good" : (aec.dtd_status === "CONVERGING" || aec.dtd_status === "DOUBLE_TALK" ? "warn" : (aec.dtd_status === "DISABLED" || aec.dtd_status === "CAPTURE_UNAVAILABLE" ? "bad" : ""));
+      setBadge("aec-status-badge", aec.dtd_status === "CAPTURE_UNAVAILABLE" ? "Захват недоступен" : (aec.dtd_status || "—"), tone);
+      el("aec-erle-value").textContent = captureAvailable && Number.isFinite(aec.erle_db) ? (aec.erle_db >= 0 ? "+" : "") + aec.erle_db.toFixed(1) + " дБ" : "—";
+      el("aec-erle-meter").value = captureAvailable && Number.isFinite(aec.erle_db) ? Math.max(0, Math.min(40, aec.erle_db)) : 0;
+      if (captureAvailable && [aec.ref_rms_dbfs, aec.mic_rms_dbfs, aec.err_rms_dbfs].every(Number.isFinite)) {
         el("aec-levels-value").textContent = `${aec.ref_rms_dbfs.toFixed(0)} / ${aec.mic_rms_dbfs.toFixed(0)} / ${aec.err_rms_dbfs.toFixed(0)}`;
       } else {
         el("aec-levels-value").textContent = "—";
@@ -714,11 +715,13 @@ function initAcousticLab() {
         const cell = el("band-erle-" + bk);
         if (cell) {
           const val = bands[bk];
-          cell.textContent = Number.isFinite(val) ? (val >= 0 ? "+" : "") + val.toFixed(1) + " дБ" : "—";
+          cell.textContent = captureAvailable && Number.isFinite(val) ? (val >= 0 ? "+" : "") + val.toFixed(1) + " дБ" : "—";
         }
       }
-      pushWaterfallColumn("waterfall-before", aec.spectrum_before_db);
-      pushWaterfallColumn("waterfall-after", aec.spectrum_after_db);
+      if (captureAvailable) {
+        pushWaterfallColumn("waterfall-before", aec.spectrum_before_db);
+        pushWaterfallColumn("waterfall-after", aec.spectrum_after_db);
+      }
       if (aecToggle) {
         aecToggle.disabled = false;
         aecToggle.checked = !!aec.enabled;

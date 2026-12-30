@@ -42,6 +42,13 @@ impl DelayBuffer {
         self.delay_samples
     }
 
+    /// Discard reference history across an unprocessed capture interval.
+    /// The configured delay and allocated storage are unchanged.
+    pub fn reset(&mut self) {
+        self.buffer.fill(0.0);
+        self.write_pos = 0;
+    }
+
     /// Pushes new reference samples into circular buffer and extracts aligned delayed samples.
     ///
     /// For each incoming sample x(t), stores it at write_pos and extracts x(t - delay_samples).

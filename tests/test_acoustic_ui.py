@@ -64,6 +64,11 @@ class Element {
     return true;
   }
   click() { return this.fire('click'); }
+  getContext() {
+    if (!this.id || !this.id.startsWith('waterfall-')) return null;
+    this.width = 256; this.height = 128;
+    return {drawImage: () => { this.columns = (this.columns || 0) + 1; }, fillRect() {}};
+  }
   remove() {}
 }
 const document = {
@@ -89,12 +94,12 @@ let current = {
   runtime:{ready:true,model_loaded:true,model_name:'fixture',pcm_rms:12,noise_floor:2,vad_level:45,last_score:0.5,last_avg_score:0.2,candidate_count:3,keyword_count:1,opened_count:1,suppressed_count:0,shadow_count:0,mode:'keyword'},
   capabilities:[{label:'PCM',value:'16 kHz',editable:false,reason:'Фиксировано'}]
 };
-let calls = []; let postError = null;
+let calls = []; let postError = null; let acousticPoll = null;
 const clone = value => JSON.parse(JSON.stringify(value));
 const context = {
   console, document, AbortController, Blob, URL, setTimeout, clearTimeout,
   btoa: bytes => Buffer.from(bytes, 'binary').toString('base64'),
-  setInterval() { return 1; }, clearInterval() {},
+  setInterval(fn, ms) { if (ms === 1000) acousticPoll = fn; return 1; }, clearInterval() {},
   window:{addEventListener() {},print() {}},
   fetch: async (url, options = {}) => {
     if (input.case === 'profiles_cue_volume_upload') {
@@ -302,6 +307,31 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
       assert.equal(get('band-erle-full').textContent, '+29.4 дБ');
       assert.equal(get('aec-enabled-toggle').disabled, false);
       assert.equal(get('aec-enabled-toggle').checked, true);
+
+      // Same actual polling renderer with last numeric values still present
+      // but no current capture; do not display stale metrics as live.
+      const beforeColumns = get('waterfall-before').columns;
+      const afterColumns = get('waterfall-after').columns;
+      assert.ok(beforeColumns > 0 && afterColumns > 0);
+      current.aec.capture_available = false;
+      current.aec.dtd_status = 'CAPTURE_UNAVAILABLE';
+      await acousticPoll(); await settle();
+      assert.equal(get('aec-status-badge').textContent, 'Захват недоступен');
+      assert.equal(get('aec-erle-value').textContent, '—');
+      assert.equal(get('aec-levels-value').textContent, '—');
+      assert.equal(get('band-erle-full').textContent, '—');
+      assert.equal(get('aec-erle-meter').value, 0);
+      assert.equal(get('aec-enabled-toggle').checked, true);
+      assert.equal(get('waterfall-before').columns, beforeColumns);
+      assert.equal(get('waterfall-after').columns, afterColumns);
+      current.aec.capture_available = true;
+      current.aec.dtd_status = 'MUTED';
+      current.aec.ref_rms_dbfs = -120.0;
+      await acousticPoll(); await settle();
+      assert.equal(get('aec-status-badge').textContent, 'MUTED');
+      assert.match(get('aec-levels-value').textContent, /^-120 /);
+      assert.ok(get('waterfall-before').columns > beforeColumns);
+      assert.ok(get('waterfall-after').columns > afterColumns);
     } else if (input.case === 'profiles_cue_volume_upload') {
       context.initAcousticLab(); await settle();
       const get = id => document.getElementById(id);

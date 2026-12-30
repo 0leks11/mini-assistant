@@ -7627,7 +7627,7 @@ capture_device = "hw:0,2"
             },
             40,
         );
-        lab.set_aec_telemetry(aec_telem);
+        lab.set_aec_telemetry(aec_telem.clone());
 
         let cfg_file = temp_dir.join("config.toml");
         std::fs::write(&cfg_file, "[audio]\nstartup_volume = 1\n").unwrap();
@@ -7692,6 +7692,7 @@ capture_device = "hw:0,2"
         assert_eq!(code, 200);
         assert_eq!(aec_resp["status"], "ok");
         assert_eq!(aec_resp["enabled"], true);
+        assert_eq!(aec_resp["capture_available"], true);
         assert_eq!(aec_resp["dtd_status"], "ACTIVE");
         assert!((aec_resp["erle_db"].as_f64().unwrap() - 28.4).abs() < 0.1);
         assert!(aec_resp["band_erle_db"]["full"].is_number());
@@ -7716,6 +7717,7 @@ capture_device = "hw:0,2"
         let (code, ram_resp) = send_req(local_addr, &req_cal_ram).await;
         assert_eq!(code, 200);
         assert_eq!(ram_resp["enabled"], false);
+        assert_eq!(ram_resp["capture_available"], true);
         assert_eq!(ram_resp["dtd_status"], "DISABLED");
 
         // 5. Owner can enable + persist to config.toml
@@ -7730,6 +7732,16 @@ capture_device = "hw:0,2"
         let cfg_text = std::fs::read_to_string(&cfg_file).unwrap();
         assert!(cfg_text.contains("[audio.aec]"));
         assert!(cfg_text.contains("enabled = true"));
+
+        // Capture loss is separate from the persisted owner AEC setting;
+        // authorized readers see explicit unavailability, not stale ACTIVE.
+        aec_telem.capture_ended();
+        let (code, lost) = send_req(local_addr, &req_get).await;
+        assert_eq!(code, 200);
+        assert_eq!(lost["enabled"], true);
+        assert_eq!(lost["capture_available"], false);
+        assert_eq!(lost["dtd_status"], "CAPTURE_UNAVAILABLE");
+        assert_eq!(lost["blocks_processed"], 1);
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;

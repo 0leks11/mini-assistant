@@ -109,6 +109,38 @@ impl PartitionedMdfFilter {
         }
     }
 
+    /// Start a fresh convergence epoch after the AEC path was bypassed.
+    /// Prior weights, reference overlap/partitions, RES and smoothed metrics
+    /// no longer describe the contiguous capture timeline. Reuse all buffers
+    /// and FFT plans rather than allocating on the capture thread.
+    pub fn reset(&mut self) {
+        for partition in &mut self.x_freq {
+            partition.fill(Complex32::default());
+        }
+        for partition in &mut self.w_freq {
+            partition.fill(Complex32::default());
+        }
+        self.x_old.fill(0.0);
+        self.power_spectrum.fill(1e-3);
+        self.fft_in_out.fill(Complex32::default());
+        self.d_hat_freq.fill(Complex32::default());
+        self.e_freq.fill(Complex32::default());
+        self.scratch.fill(Complex32::default());
+        self.res.reset();
+        self.energy_mic = 0.0;
+        self.energy_ref = 0.0;
+        self.energy_err = 0.0;
+        self.coupling_gain_sq = 1.0;
+        self.adapted_blocks = 0;
+        self.dt_streak = 0;
+        self.diverge_streak = 0;
+        self.last_double_talk = false;
+        self.band_before_pwr.fill(1e-12);
+        self.band_after_pwr.fill(1e-12);
+        self.spectrum_before_db.fill(-120.0);
+        self.spectrum_after_db.fill(-120.0);
+    }
+
     /// Processes one block of microphone input y(n) and aligned reference x(n) (BLOCK_SIZE = 256 samples).
     ///
     /// Returns the cleaned error block e(n) where the estimated acoustic echo and residual harmonics have been suppressed.

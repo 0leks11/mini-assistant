@@ -13,7 +13,7 @@ pub mod res;
 pub mod ring_buffer;
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use self::mdf::{MdfConfig, PartitionedMdfFilter, BLOCK_SIZE};
@@ -95,6 +95,10 @@ pub struct AecBandErle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AecTelemetrySnapshot {
     pub enabled: bool,
+    /// False until the current reader has emitted a block, or after it ends.
+    /// Numeric metrics remain the last observation, not current measurements.
+    #[serde(default)]
+    pub capture_available: bool,
     pub dtd_status: String,
     pub erle_db: f32,
     pub mic_rms_dbfs: f32,
@@ -111,10 +115,15 @@ pub struct AecTelemetrySnapshot {
 
 pub const AEC_SPECTRUM_BINS: usize = 32;
 
+const CAPTURE_PENDING: u8 = 0;
+const CAPTURE_LIVE: u8 = 1;
+const CAPTURE_UNAVAILABLE: u8 = 2;
+
 /// Lock-free runtime telemetry and enable toggle shared between the ALSA capture thread and HTTP API.
 #[derive(Debug)]
 pub struct SharedAecTelemetry {
     enabled: AtomicBool,
+    capture_state: AtomicU8,
     erle_db_bits: AtomicU32,
     mic_rms_dbfs_bits: AtomicU32,
     ref_rms_dbfs_bits: AtomicU32,
@@ -133,6 +142,7 @@ impl SharedAecTelemetry {
     pub fn new(config: AecConfig) -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(config.enabled),
+            capture_state: AtomicU8::new(CAPTURE_PENDING),
             erle_db_bits: AtomicU32::new(0.0_f32.to_bits()),
             mic_rms_dbfs_bits: AtomicU32::new((-120.0_f32).to_bits()),
             ref_rms_dbfs_bits: AtomicU32::new((-120.0_f32).to_bits()),
@@ -160,6 +170,18 @@ impl SharedAecTelemetry {
         cfg.enabled = enabled;
     }
 
+    /// The sole capture reader started, but has not yet published a block.
+    pub fn capture_started(&self) {
+        self.capture_state.store(CAPTURE_PENDING, Ordering::Release);
+    }
+
+    /// The sole capture reader ended or lost its consumer. Keep the requested
+    /// AEC setting and last historical metrics, but no longer call them live.
+    pub fn capture_ended(&self) {
+        self.capture_state
+            .store(CAPTURE_UNAVAILABLE, Ordering::Release);
+    }
+
     /// Publishes block telemetry from the real-time capture thread without locks.
     pub fn publish(&self, metrics: &AecMetrics, adapted_blocks: usize) {
         self.erle_db_bits
@@ -175,6 +197,7 @@ impl SharedAecTelemetry {
         self.adapted_blocks
             .store(adapted_blocks as u64, Ordering::Relaxed);
         self.blocks_processed.fetch_add(1, Ordering::Relaxed);
+        self.capture_state.store(CAPTURE_LIVE, Ordering::Release);
     }
 
     /// Publishes block metrics alongside 6-band ERLE and 32-band before/after spectra.
@@ -201,6 +224,8 @@ impl SharedAecTelemetry {
     /// Returns an instantaneous consistent telemetry snapshot for UI and REST consumers.
     pub fn snapshot(&self) -> AecTelemetrySnapshot {
         let enabled = self.enabled.load(Ordering::SeqCst);
+        let capture_state = self.capture_state.load(Ordering::Acquire);
+        let capture_available = capture_state == CAPTURE_LIVE;
         let erle_db = f32::from_bits(self.erle_db_bits.load(Ordering::Relaxed));
         let mic_rms_dbfs = f32::from_bits(self.mic_rms_dbfs_bits.load(Ordering::Relaxed));
         let ref_rms_dbfs = f32::from_bits(self.ref_rms_dbfs_bits.load(Ordering::Relaxed));
@@ -245,9 +270,11 @@ impl SharedAecTelemetry {
             .map(|a| round1(f32::from_bits(a.load(Ordering::Relaxed))))
             .collect();
 
-        let dtd_status = if !enabled {
+        let dtd_status = if capture_state == CAPTURE_UNAVAILABLE {
+            "CAPTURE_UNAVAILABLE"
+        } else if !enabled {
             "DISABLED"
-        } else if blocks_processed == 0 {
+        } else if !capture_available {
             "IDLE"
         } else if double_talk_active {
             "DOUBLE_TALK"
@@ -262,6 +289,7 @@ impl SharedAecTelemetry {
 
         AecTelemetrySnapshot {
             enabled,
+            capture_available,
             dtd_status,
             erle_db,
             mic_rms_dbfs,
@@ -304,6 +332,8 @@ pub struct AecProcessor {
     delay_buffer: DelayBuffer,
     filter: PartitionedMdfFilter,
     shared_telemetry: Option<Arc<SharedAecTelemetry>>,
+    // Capture-thread observation of a contiguous enabled processing epoch.
+    was_enabled: bool,
     // Intermediate normalized float buffers
     buf_mic_f32: Vec<f32>,
     buf_ref_f32: Vec<f32>,
@@ -333,6 +363,7 @@ impl AecProcessor {
             delay_buffer,
             filter,
             shared_telemetry: None,
+            was_enabled: false,
             buf_mic_f32: vec![0.0; BLOCK_SIZE],
             buf_ref_f32: vec![0.0; BLOCK_SIZE],
             buf_aligned_ref: vec![0.0; BLOCK_SIZE],
@@ -397,6 +428,14 @@ impl AecProcessor {
         );
 
         if !self.is_enabled() {
+            // Bypass does not consume reference history. Clear it once on the
+            // first observed disabled frame so re-enable cannot replay an old
+            // delay line or use a filter trained before the capture gap.
+            if self.was_enabled {
+                self.delay_buffer.reset();
+                self.filter.reset();
+                self.was_enabled = false;
+            }
             out_pcm.copy_from_slice(mic_pcm);
             if let Some(ref telem) = self.shared_telemetry {
                 let mic_db = rms_dbfs_pcm16(mic_pcm);
@@ -415,6 +454,7 @@ impl AecProcessor {
             return;
         }
 
+        self.was_enabled = true;
         const NORM: f32 = 1.0 / 32768.0;
 
         // 1. Convert to normalized float [-1.0, 1.0]
